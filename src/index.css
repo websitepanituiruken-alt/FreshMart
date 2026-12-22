@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-body: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-body);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom sleek scrollbar for cart & aisle drawers */
+.store-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.store-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.store-scroll::-webkit-scrollbar-thumb {
+  background: rgba(24, 32, 38, 0.18);
+  border-radius: 9999px;
+}
+
+.store-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 32, 38, 0.34);
+}

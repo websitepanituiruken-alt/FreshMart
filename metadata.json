@@ -1,0 +1,6 @@
+{
+  "name": "FreshMart 3D Virtual Supermarket",
+  "description": "An interactive, realistic 3D virtual supermarket with a playable shopper character, articulated shopping cart, 10 themed aisles, product pickup animations, navigation minimap, and full checkout.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
