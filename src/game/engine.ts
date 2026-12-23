@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { AISLES, PRODUCT_MAP } from '../data/catalog';
 import type {
+  CameraMode,
   CartItem,
+  CheckoutScanStatus,
   GamePhase,
   NavTarget,
   PlayerMapState,
@@ -18,13 +20,17 @@ import {
 } from './layout';
 import { buildSupermarketScene, type ActiveShelfSlot, type SupermarketSceneRefs } from './supermarketScene';
 import { buildShopperRig, type ShopperRig } from './characterAndCart';
+import { buildNpcShoppers, type NpcSystem } from './npcShoppers';
 import { StoreAudio } from './audio';
 
 export interface EngineCallbacks {
   onPhaseReady: () => void;
   onPromptChange: (prompt: ShelfInteractPrompt | null) => void;
+  onBubbleAnchor: (x: number, y: number, visible: boolean) => void;
   onMapUpdate: (state: PlayerMapState) => void;
   onPickProduct: (productId: string) => void;
+  onCameraModeChange: (mode: CameraMode) => void;
+  onCheckoutScanChange: (status: CheckoutScanStatus) => void;
   onCheckoutTrigger: () => void;
   onPauseToggle: () => void;
 }
@@ -40,10 +46,21 @@ interface ActivePickupAnim {
   pickSide: number;
 }
 
+interface CheckoutSequence {
+  active: boolean;
+  lane: (typeof CHECKOUT_LANES)[number];
+  meshes: Array<{ group: THREE.Group; name: string; scanned: boolean }>;
+  progress: number;
+  totalDuration: number;
+  laserFlash: number;
+  scannedCount: number;
+}
+
 // Module-scope reusable scratch math objects (zero GC inside animation loop)
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
+const _proj = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -66,12 +83,14 @@ export class SupermarketEngine {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private storeScene: SupermarketSceneRefs;
+  private npcSystem: NpcSystem;
   private shopper: ShopperRig;
   public audio = new StoreAudio();
   private colliders = buildStoreColliders();
   private isSoftwareGl: boolean;
 
   private phase: GamePhase = 'welcome';
+  private cameraMode: CameraMode = 'third_person';
   private frameId = 0;
   private disposed = false;
   private lastTs = 0;
@@ -84,6 +103,7 @@ export class SupermarketEngine {
   private speed = 0;
   private turnRate = 0;
   private wheelSpin = 0;
+  private currentFov = 56;
 
   // Camera orbit state (relative to behind shopper)
   private camYawOffset = 0;
@@ -95,6 +115,11 @@ export class SupermarketEngine {
   private pointerDownPos = { x: 0, y: 0 };
   private raycaster = new THREE.Raycaster();
   private ndc = new THREE.Vector2();
+  private hoverSlot: ActiveShelfSlot | null = null;
+  private lastHoverRaycast = 0;
+  private pointerClientX = -1;
+  private pointerClientY = -1;
+  private pointerInsideCanvas = false;
 
   // Damped camera position & target
   private smoothCamPos = new THREE.Vector3(14, 4.2, 20);
@@ -111,8 +136,10 @@ export class SupermarketEngine {
 
   // Interaction & animation state
   private currentPrompt: ShelfInteractPrompt | null = null;
+  private activeTargetSlot: ActiveShelfSlot | null = null;
   private nearestSlot: ActiveShelfSlot | null = null;
   private pickupAnim: ActivePickupAnim | null = null;
+  private checkoutSeq: CheckoutSequence | null = null;
 
   // Navigation target state
   private navTarget: NavTarget | null = null;
@@ -191,9 +218,12 @@ export class SupermarketEngine {
 
     const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy() || 1);
 
-    // Build supermarket interior + character/cart rig
+    // Build supermarket interior + autonomous NPC shoppers + player shopper/cart rig
     this.storeScene = buildSupermarketScene(maxAniso, this.isSoftwareGl);
     this.scene.add(this.storeScene.group);
+
+    this.npcSystem = buildNpcShoppers(maxAniso);
+    this.scene.add(this.npcSystem.group);
 
     this.shopper = buildShopperRig(maxAniso);
     this.shopper.root.position.set(this.playerX, 0, this.playerZ);
@@ -223,11 +253,17 @@ export class SupermarketEngine {
 
     const dom = this.renderer.domElement;
     dom.addEventListener('pointerdown', this.handlePointerDown);
+    dom.addEventListener('pointerleave', this.handlePointerLeave);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
     dom.addEventListener('wheel', this.handleWheel, { passive: true });
     dom.addEventListener('webglcontextlost', this.handleContextLost);
   }
+
+  private handlePointerLeave = () => {
+    this.pointerInsideCanvas = false;
+    this.hoverSlot = null;
+  };
 
   private handleContextLost = (e: Event) => {
     e.preventDefault();
@@ -245,6 +281,7 @@ export class SupermarketEngine {
   private handleBlur = () => {
     this.keys.clear();
     this.isDragging = false;
+    this.hoverSlot = null;
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -264,11 +301,15 @@ export class SupermarketEngine {
       return;
     }
 
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.checkoutSeq?.active) return;
 
-    if (!this.keys.has(code) && (code === 'KeyE' || code === 'Space')) {
-      this.audio.unlock();
-      this.triggerInteract();
+    if (!this.keys.has(code)) {
+      if (code === 'KeyE' || code === 'Space') {
+        this.audio.unlock();
+        this.triggerInteract();
+      } else if (code === 'KeyV') {
+        this.toggleCameraMode();
+      }
     }
 
     this.keys.add(code);
@@ -288,57 +329,84 @@ export class SupermarketEngine {
   };
 
   private handlePointerMove = (e: PointerEvent) => {
-    if (!this.isDragging || this.phase !== 'playing') return;
+    this.pointerClientX = e.clientX;
+    this.pointerClientY = e.clientY;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerInsideCanvas =
+      e.target === this.renderer.domElement &&
+      e.clientX >= rect.left &&
+      e.clientX <= rect.right &&
+      e.clientY >= rect.top &&
+      e.clientY <= rect.bottom;
+
+    if (!this.isDragging || this.phase !== 'playing' || this.checkoutSeq?.active) return;
     const dx = e.clientX - this.dragStartX;
     const dy = e.clientY - this.dragStartY;
     this.dragStartX = e.clientX;
     this.dragStartY = e.clientY;
 
     this.camYawOffset -= dx * 0.006;
-    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0045, 0.14, 0.88);
+    const maxPitch = this.cameraMode === 'first_person' ? 0.55 : 0.88;
+    const minPitch = this.cameraMode === 'first_person' ? -0.35 : 0.14;
+    this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.0045, minPitch, maxPitch);
   };
 
   private handlePointerUp = (e: PointerEvent) => {
     if (!this.isDragging) return;
     this.isDragging = false;
-    this.renderer.domElement.style.cursor = 'grab';
+    this.renderer.domElement.style.cursor = this.hoverSlot ? 'pointer' : 'grab';
 
     // Treat short tap/click as shelf product selection if close
     const moved = Math.hypot(
       e.clientX - this.pointerDownPos.x,
       e.clientY - this.pointerDownPos.y,
     );
-    if (moved < 6 && this.phase === 'playing') {
+    if (moved < 6 && this.phase === 'playing' && !this.checkoutSeq?.active) {
       this.tryClickPickProduct(e.clientX, e.clientY);
     }
   };
 
   private handleWheel = (e: WheelEvent) => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.cameraMode === 'first_person') return;
     this.camDist = THREE.MathUtils.clamp(this.camDist + e.deltaY * 0.004, 2.8, 7.6);
   };
 
-  private tryClickPickProduct(clientX: number, clientY: number) {
+  public toggleCameraMode() {
+    this.cameraMode = this.cameraMode === 'third_person' ? 'first_person' : 'third_person';
+    this.shopper.headGroup.visible = this.cameraMode === 'third_person';
+    if (this.cameraMode === 'first_person') {
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch, -0.15, 0.25);
+    } else {
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch, 0.18, 0.82);
+    }
+    this.audio.playUiClick();
+    this.callbacks.onCameraModeChange(this.cameraMode);
+  }
+
+  private raycastShelfSlot(clientX: number, clientY: number, maxPlayerDist: number): ActiveShelfSlot | null {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.ndc, this.camera);
 
-    // Check only active visible shelf front meshes within generous reach
     let bestSlot: ActiveShelfSlot | null = null;
     let bestDist = Infinity;
 
     for (const slot of this.storeScene.shelfSlots) {
       if (slot.remainingStock <= 0) continue;
       const distPlayer = Math.hypot(slot.x - this.playerX, slot.z - this.playerZ);
-      if (distPlayer > 3.6) continue;
+      if (distPlayer > maxPlayerDist) continue;
       const hits = this.raycaster.intersectObjects(slot.meshes, true);
       if (hits.length > 0 && hits[0].distance < bestDist) {
         bestDist = hits[0].distance;
         bestSlot = slot;
       }
     }
+    return bestSlot;
+  }
 
+  private tryClickPickProduct(clientX: number, clientY: number) {
+    const bestSlot = this.raycastShelfSlot(clientX, clientY, 3.2);
     if (bestSlot && !this.pickupAnim) {
       this.startPickupAnimation(bestSlot);
     }
@@ -351,6 +419,7 @@ export class SupermarketEngine {
       this.isDragging = false;
     } else {
       this.audio.unlock();
+      this.shopper.headGroup.visible = this.cameraMode === 'third_person';
     }
   }
 
@@ -455,25 +524,139 @@ export class SupermarketEngine {
   }
 
   public resetStore() {
+    this.clearCheckoutMeshes();
     this.cartItems = [];
     this.pickupAnim = null;
+    this.hoverSlot = null;
+    this.activeTargetSlot = null;
     this.shopper.syncBasketItems([], this.storeScene.productFactory);
     this.storeScene.resetAllStock();
     this.setNavTarget(null);
     this.teleportToEntrance();
   }
 
-  public triggerInteract() {
-    if (this.phase !== 'playing' || this.pickupAnim) return;
-
-    if (this.currentPrompt?.type === 'checkout') {
+  public startCheckoutSequence() {
+    if (this.cartItems.length === 0 || this.checkoutSeq?.active) {
       this.audio.playCheckoutChime();
       this.callbacks.onCheckoutTrigger();
       return;
     }
 
-    if (this.nearestSlot && this.nearestSlot.remainingStock > 0) {
-      this.startPickupAnimation(this.nearestSlot);
+    this.keys.clear();
+    this.hoverSlot = null;
+    this.activeTargetSlot = null;
+    this.storeScene.highlightRing.visible = false;
+    this.callbacks.onPromptChange(null);
+    this.callbacks.onBubbleAnchor(0, 0, false);
+
+    // Scan items right at whichever checkout counter the player is closest to
+    const lane = this.getClosestCheckoutLane();
+    this.playerX = lane.x + 1.45;
+    this.playerZ = lane.z - 0.1;
+    this.heading = -Math.PI * 0.42;
+    this.shopper.root.position.set(this.playerX, 0, this.playerZ);
+    this.shopper.root.rotation.y = this.heading;
+    this.shopper.headGroup.visible = true;
+
+    // Build up to 6 visible items riding down the ribbed conveyor belt
+    const meshes: CheckoutSequence['meshes'] = [];
+    for (const item of this.cartItems) {
+      const def = PRODUCT_MAP[item.productId];
+      if (!def) continue;
+      for (let q = 0; q < item.quantity && meshes.length < 6; q++) {
+        const g = this.storeScene.productFactory.buildProductMesh(def);
+        g.position.set(lane.x + 0.22, 0.905, lane.z - 1.35);
+        g.visible = false;
+        this.scene.add(g);
+        meshes.push({ group: g, name: def.name, scanned: false });
+      }
+    }
+
+    const totalDuration = Math.max(1.6, meshes.length * 0.56 + 0.65);
+    this.checkoutSeq = {
+      active: true,
+      lane,
+      meshes,
+      progress: 0,
+      totalDuration,
+      laserFlash: 0,
+      scannedCount: 0,
+    };
+
+    this.callbacks.onCheckoutScanChange({
+      active: true,
+      laneId: lane.id,
+      currentName: meshes[0]?.name || 'Scanning items',
+      scannedCount: 0,
+      totalCount: meshes.length,
+    });
+  }
+
+  public skipCheckoutSequence() {
+    if (!this.checkoutSeq?.active) return;
+    this.clearCheckoutMeshes();
+    this.callbacks.onCheckoutScanChange({
+      active: false,
+      currentName: '',
+      scannedCount: 0,
+      totalCount: 0,
+    });
+    this.audio.playCheckoutChime();
+    this.callbacks.onCheckoutTrigger();
+  }
+
+  private clearCheckoutMeshes() {
+    if (this.checkoutSeq) {
+      for (const m of this.checkoutSeq.meshes) {
+        this.scene.remove(m.group);
+      }
+      this.checkoutSeq = null;
+    }
+  }
+
+  private getClosestCheckoutLane() {
+    let closest = CHECKOUT_LANES[0];
+    let bestD = Infinity;
+    for (const l of CHECKOUT_LANES) {
+      const d = Math.hypot(this.playerX - l.x, this.playerZ - l.z);
+      if (d < bestD) {
+        bestD = d;
+        closest = l;
+      }
+    }
+    return closest;
+  }
+
+  private isNearCheckout(): boolean {
+    // Generous zone covering front approach, sides, and rear of all 5 checkout lanes
+    const minLaneX = CHECKOUT_LANES[0].x - 2.2;
+    const maxLaneX = CHECKOUT_LANES[CHECKOUT_LANES.length - 1].x + 2.4;
+    const laneZ = CHECKOUT_LANES[0].z;
+    return (
+      this.playerX >= minLaneX &&
+      this.playerX <= maxLaneX &&
+      this.playerZ >= laneZ - 2.6 &&
+      this.playerZ <= laneZ + 4.2
+    );
+  }
+
+  public triggerInteract() {
+    if (this.phase !== 'playing' || this.pickupAnim || this.checkoutSeq?.active) return;
+
+    if (
+      this.currentPrompt?.type === 'checkout' ||
+      (this.isNearCheckout() && this.cartItems.length > 0 && !this.activeTargetSlot)
+    ) {
+      this.startCheckoutSequence();
+      return;
+    }
+
+    const target = this.activeTargetSlot || this.nearestSlot;
+    if (target && target.remainingStock > 0) {
+      const dist = Math.hypot(target.x - this.playerX, target.z - this.playerZ);
+      if (dist <= 3.2) {
+        this.startPickupAnimation(target);
+      }
     }
   }
 
@@ -552,24 +735,73 @@ export class SupermarketEngine {
     return { x, z };
   }
 
-  private updateProximityPrompt() {
-    // Check if near any checkout lane first
-    let nearCheckout = false;
-    for (const lane of CHECKOUT_LANES) {
-      const d = Math.hypot(this.playerX - lane.x, this.playerZ - (lane.z + 2.4));
-      if (d < 2.2) {
-        nearCheckout = true;
-        break;
-      }
+  private updateProximityPrompt(nowMs: number) {
+    // Throttled pointer hover raycast — only activates when pointer is genuinely near a shelf item
+    if (this.pointerInsideCanvas && !this.isDragging && nowMs - this.lastHoverRaycast > 45) {
+      this.lastHoverRaycast = nowMs;
+      this.hoverSlot = this.raycastShelfSlot(this.pointerClientX, this.pointerClientY, 3.8);
+      this.renderer.domElement.style.cursor = this.hoverSlot ? 'pointer' : 'grab';
     }
 
+    const nearCheckout = this.isNearCheckout();
+
+    // Priority 1: Hovered shelf item
+    if (this.hoverSlot && this.hoverSlot.remainingStock > 0) {
+      const slot = this.hoverSlot;
+      const def = PRODUCT_MAP[slot.productId];
+      const dist = Math.hypot(slot.x - this.playerX, slot.z - this.playerZ);
+      const canReach = dist <= 3.2;
+      const inCartQty = this.cartItems.find((i) => i.productId === def.id)?.quantity ?? 0;
+
+      this.activeTargetSlot = slot;
+      this.nearestSlot = canReach ? slot : null;
+
+      this.storeScene.highlightRing.visible = true;
+      this.storeScene.highlightRing.position.set(
+        slot.x + slot.facingX * 0.26,
+        slot.surfaceY + 0.14,
+        slot.z,
+      );
+      this.storeScene.highlightRing.rotation.y = Math.PI / 2;
+      this.storeScene.highlightRing.scale.setScalar(1 + Math.sin(this.elapsed * 5.0) * 0.08);
+
+      if (
+        this.currentPrompt?.source !== 'hover' ||
+        this.currentPrompt?.productId !== def.id ||
+        this.currentPrompt?.remainingStock !== slot.remainingStock ||
+        this.currentPrompt?.inCartQty !== inCartQty ||
+        this.currentPrompt?.canReach !== canReach
+      ) {
+        this.currentPrompt = {
+          type: 'product',
+          source: 'hover',
+          productId: def.id,
+          aisleId: def.aisleId,
+          name: def.name,
+          brand: def.brand,
+          unit: def.unit,
+          price: def.price,
+          remainingStock: slot.remainingStock,
+          inCartQty,
+          canReach,
+          actionText: canReach ? 'Pick up' : 'Walk closer',
+        };
+        this.callbacks.onPromptChange(this.currentPrompt);
+      }
+      return;
+    }
+
+    // Priority 2: Anywhere in the checkout lane zone with items in cart
     if (nearCheckout && this.cartItems.length > 0) {
+      this.activeTargetSlot = null;
       this.nearestSlot = null;
       this.storeScene.highlightRing.visible = false;
       const next: ShelfInteractPrompt = {
         type: 'checkout',
+        source: 'proximity',
         name: 'Checkout Counter',
-        actionText: 'Press E to checkout',
+        canReach: true,
+        actionText: 'Scan & pay now',
       };
       if (this.currentPrompt?.type !== 'checkout') {
         this.currentPrompt = next;
@@ -578,18 +810,18 @@ export class SupermarketEngine {
       return;
     }
 
-    // Find closest stocked shelf product within 2.55m
+    // Priority 3: Nearest stocked shelf product ONLY when stepping close to the shelf
+    // Center of aisle is ~1.59m from slot.x, so 1.42m keeps middle-of-aisle walking completely clear!
     let best: ActiveShelfSlot | null = null;
     let bestScore = Infinity;
 
     for (const slot of this.storeScene.shelfSlots) {
       if (slot.remainingStock <= 0) continue;
       const dist = Math.hypot(slot.x - this.playerX, slot.z - this.playerZ);
-      if (dist > 2.55) continue;
+      if (dist > 1.42) continue;
 
-      // Favor items on the side of the aisle we're inside
       const sideCheck = (this.playerX - slot.x) * slot.facingX;
-      if (sideCheck < -0.15) continue; // Ignore back side behind gondola spine
+      if (sideCheck < 0.05) continue;
 
       if (dist < bestScore) {
         bestScore = dist;
@@ -598,9 +830,12 @@ export class SupermarketEngine {
     }
 
     this.nearestSlot = best;
+    this.activeTargetSlot = best;
 
     if (best) {
       const def = PRODUCT_MAP[best.productId];
+      const inCartQty = this.cartItems.find((i) => i.productId === def.id)?.quantity ?? 0;
+
       this.storeScene.highlightRing.visible = true;
       this.storeScene.highlightRing.position.set(
         best.x + best.facingX * 0.26,
@@ -608,15 +843,17 @@ export class SupermarketEngine {
         best.z,
       );
       this.storeScene.highlightRing.rotation.y = Math.PI / 2;
-      const s = 1 + Math.sin(this.elapsed * 4.5) * 0.08;
-      this.storeScene.highlightRing.scale.setScalar(s);
+      this.storeScene.highlightRing.scale.setScalar(1 + Math.sin(this.elapsed * 4.5) * 0.08);
 
       if (
+        this.currentPrompt?.source !== 'proximity' ||
         this.currentPrompt?.productId !== best.productId ||
-        this.currentPrompt?.remainingStock !== best.remainingStock
+        this.currentPrompt?.remainingStock !== best.remainingStock ||
+        this.currentPrompt?.inCartQty !== inCartQty
       ) {
         this.currentPrompt = {
           type: 'product',
+          source: 'proximity',
           productId: def.id,
           aisleId: def.aisleId,
           name: def.name,
@@ -624,7 +861,9 @@ export class SupermarketEngine {
           unit: def.unit,
           price: def.price,
           remainingStock: best.remainingStock,
-          actionText: 'Press E to pick up',
+          inCartQty,
+          canReach: true,
+          actionText: 'Pick up',
         };
         this.callbacks.onPromptChange(this.currentPrompt);
       }
@@ -633,8 +872,46 @@ export class SupermarketEngine {
       if (this.currentPrompt !== null) {
         this.currentPrompt = null;
         this.callbacks.onPromptChange(null);
+        this.callbacks.onBubbleAnchor(0, 0, false);
       }
     }
+  }
+
+  private projectBubbleAnchor() {
+    if (!this.currentPrompt || this.phase !== 'playing' || this.checkoutSeq?.active) {
+      this.callbacks.onBubbleAnchor(0, 0, false);
+      return;
+    }
+
+    if (this.currentPrompt.type === 'checkout') {
+      const closest = this.getClosestCheckoutLane();
+      _proj.set(closest.x + 0.2, 1.85, closest.z + 0.6);
+    } else if (this.activeTargetSlot) {
+      _proj.set(
+        this.activeTargetSlot.x + this.activeTargetSlot.facingX * 0.12,
+        this.activeTargetSlot.surfaceY + 0.42,
+        this.activeTargetSlot.z,
+      );
+    } else {
+      this.callbacks.onBubbleAnchor(0, 0, false);
+      return;
+    }
+
+    _proj.project(this.camera);
+    if (_proj.z > 1 || _proj.z < -1) {
+      this.callbacks.onBubbleAnchor(0, 0, false);
+      return;
+    }
+
+    const w = this.renderer.domElement.clientWidth || window.innerWidth;
+    const h = this.renderer.domElement.clientHeight || window.innerHeight;
+    const sx = (_proj.x * 0.5 + 0.5) * w;
+    const sy = (-_proj.y * 0.5 + 0.5) * h;
+
+    // Keep comfortably inside visible viewport bounds
+    const clampedX = THREE.MathUtils.clamp(sx, 118, w - 118);
+    const clampedY = THREE.MathUtils.clamp(sy, 112, h - 56);
+    this.callbacks.onBubbleAnchor(clampedX, clampedY, true);
   }
 
   private pushMapState(force = false) {
@@ -642,9 +919,7 @@ export class SupermarketEngine {
     if (!force && now - this.lastMapPush < 110) return;
     this.lastMapPush = now;
 
-    const nearCheckout = CHECKOUT_LANES.some(
-      (lane) => Math.hypot(this.playerX - lane.x, this.playerZ - (lane.z + 2.4)) < 2.2,
-    );
+    const nearCheckout = this.isNearCheckout();
 
     this.callbacks.onMapUpdate({
       x: this.playerX,
@@ -680,8 +955,70 @@ export class SupermarketEngine {
     this.storeScene.exitDoorLeft.position.x = -12.48 - this.exitOpen;
     this.storeScene.exitDoorRight.position.x = -10.52 + this.exitOpen;
 
+    // Update autonomous NPC shoppers patrolling aisles & concourses
+    this.npcSystem.update(dt);
+
+    // Update animated supermarket atmosphere (produce mist, freezer mist, conveyor UV scroll, scanner laser)
+    let conveyorSpeed = 0.08;
+    let laserStrength = 0;
+
+    if (this.checkoutSeq?.active) {
+      const seq = this.checkoutSeq;
+      seq.progress += dt;
+      conveyorSpeed = 0.85;
+      seq.laserFlash = Math.max(0, seq.laserFlash - dt * 5.2);
+      laserStrength = seq.laserFlash;
+
+      const lane = seq.lane;
+      const spacing = 0.56;
+      const scanZ = lane.z + 0.48;
+      const startZ = lane.z - 1.45;
+      const endZ = lane.z + 1.3;
+
+      seq.meshes.forEach((m, idx) => {
+        const localT = seq.progress - idx * spacing;
+        if (localT < 0) {
+          m.group.visible = false;
+          return;
+        }
+        const frac = THREE.MathUtils.clamp(localT / 1.15, 0, 1);
+        m.group.visible = true;
+        m.group.position.set(lane.x + 0.22, 0.905, THREE.MathUtils.lerp(startZ, endZ, frac));
+        if (!m.scanned && m.group.position.z >= scanZ) {
+          m.scanned = true;
+          seq.scannedCount++;
+          seq.laserFlash = 1.0;
+          this.audio.playScanBeep();
+          this.callbacks.onCheckoutScanChange({
+            active: true,
+            laneId: lane.id,
+            currentName: m.name,
+            scannedCount: seq.scannedCount,
+            totalCount: seq.meshes.length,
+          });
+        }
+      });
+
+      // Smooth cinematic framing of the active checkout lane conveyor + red laser scanner
+      _v1.set(lane.x + 2.55, 2.15, lane.z + 1.65);
+      _v2.set(lane.x + 0.1, 1.0, lane.z + 0.25);
+      this.smoothCamPos.lerp(_v1, 1 - Math.exp(-5.5 * dt));
+      this.smoothLookTarget.lerp(_v2, 1 - Math.exp(-5.5 * dt));
+      this.camera.position.copy(this.smoothCamPos);
+      this.camera.lookAt(this.smoothLookTarget);
+      this.storeScene.updateAtmosphere(dt, this.elapsed, conveyorSpeed, laserStrength, lane);
+
+      if (seq.progress >= seq.totalDuration) {
+        this.skipCheckoutSequence();
+      }
+      return;
+    }
+
+    this.storeScene.updateAtmosphere(dt, this.elapsed, conveyorSpeed, laserStrength);
+
     // Welcome / Pause / Checkout cinematic gentle camera pan inside FreshMart
     if (this.phase !== 'playing') {
+      this.callbacks.onBubbleAnchor(0, 0, false);
       const t = this.elapsed * 0.16;
       const desiredX = Math.sin(t) * 10.5 + 1.5;
       const desiredZ = 13.8 + Math.cos(t * 0.8) * 1.8;
@@ -701,22 +1038,32 @@ export class SupermarketEngine {
       return;
     }
 
-    // Active player controls (WASD / Arrow keys)
+    // Active player controls (WASD / Arrow keys + Shift sprint)
     const forward =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
     const turn =
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0) -
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0);
+    const sprinting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
 
     // Pause slightly while picking up product for grounded feel
     const moveLock = this.pickupAnim && this.pickupAnim.progress < 0.65 ? 0.18 : 1.0;
 
-    const targetSpeed = (forward > 0 ? 4.4 : forward < 0 ? -2.7 : 0) * moveLock;
-    const targetTurnRate = turn * 2.15 * moveLock;
+    const fwdSpeed = sprinting ? 6.5 : 4.4;
+    const targetSpeed = (forward > 0 ? fwdSpeed : forward < 0 ? -2.9 : 0) * moveLock;
+    const targetTurnRate = turn * 2.2 * moveLock;
 
     this.speed = THREE.MathUtils.damp(this.speed, targetSpeed, 10, dt);
     this.turnRate = THREE.MathUtils.damp(this.turnRate, targetTurnRate, 11, dt);
+
+    // Subtle dynamic FOV widening when sprinting
+    const targetFov = forward > 0 && sprinting ? 61.5 : this.cameraMode === 'first_person' ? 62 : 56;
+    if (Math.abs(this.currentFov - targetFov) > 0.05) {
+      this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, 7, dt);
+      this.camera.fov = this.currentFov;
+      this.camera.updateProjectionMatrix();
+    }
 
     this.heading += this.turnRate * dt;
 
@@ -740,7 +1087,7 @@ export class SupermarketEngine {
 
     // Footstep Web Audio synth
     if (actualDist > 0.008) {
-      this.audio.playFootstep(nowMs, Math.abs(this.speed) / 3.2);
+      this.audio.playFootstep(nowMs, Math.abs(this.speed) / 3.0);
     }
 
     // Apply position & facing to shopper root
@@ -755,11 +1102,9 @@ export class SupermarketEngine {
       pickPhase = Math.min(1, this.pickupAnim.progress);
       pickSide = this.pickupAnim.pickSide;
 
-      // Basket world target position (above cart interior)
       _v3.set(0, 0.92, 0.96);
       this.shopper.root.localToWorld(_v3);
 
-      // Arc trajectory from shelf to shopping cart
       const t = pickPhase;
       this.pickupAnim.flyingMesh.position.lerpVectors(this.pickupAnim.startPos, _v3, t);
       this.pickupAnim.flyingMesh.position.y += Math.sin(t * Math.PI) * 0.42;
@@ -802,36 +1147,54 @@ export class SupermarketEngine {
       }
     }
 
-    // Update shelf proximity prompt
-    this.updateProximityPrompt();
+    // Update shelf hover + proximity prompt
+    this.updateProximityPrompt(nowMs);
 
-    // Third-person smooth damped camera clamped neatly inside store interior
-    const camYaw = this.heading + Math.PI + this.camYawOffset;
-    const horizDist = this.camDist * Math.cos(this.camPitch);
-    const desiredCamX = this.playerX + Math.sin(camYaw) * horizDist;
-    const desiredCamZ = this.playerZ + Math.cos(camYaw) * horizDist;
-    const desiredCamY = THREE.MathUtils.clamp(
-      1.6 + this.camDist * Math.sin(this.camPitch),
-      1.45,
-      STORE_BOUNDS.ceilingY - 0.85,
-    );
+    // Camera choreography: Third-Person Chase vs First-Person Eye-Level
+    if (this.cameraMode === 'first_person') {
+      const eyeYaw = this.heading + this.camYawOffset;
+      _v1.set(
+        this.playerX + Math.sin(this.heading) * 0.14,
+        1.64 + Math.abs(Math.sin(this.elapsed * 7.2)) * Math.min(1, Math.abs(this.speed) / 4) * 0.025,
+        this.playerZ + Math.cos(this.heading) * 0.14,
+      );
+      _v2.set(
+        _v1.x + Math.sin(eyeYaw) * Math.cos(this.camPitch) * 3.0,
+        _v1.y - Math.sin(this.camPitch) * 2.2,
+        _v1.z + Math.cos(eyeYaw) * Math.cos(this.camPitch) * 3.0,
+      );
+    } else {
+      const camYaw = this.heading + Math.PI + this.camYawOffset;
+      const horizDist = this.camDist * Math.cos(this.camPitch);
+      const desiredCamX = this.playerX + Math.sin(camYaw) * horizDist;
+      const desiredCamZ = this.playerZ + Math.cos(camYaw) * horizDist;
+      const desiredCamY = THREE.MathUtils.clamp(
+        1.6 + this.camDist * Math.sin(this.camPitch),
+        1.45,
+        STORE_BOUNDS.ceilingY - 0.85,
+      );
 
-    _v1.set(
-      THREE.MathUtils.clamp(desiredCamX, STORE_BOUNDS.minX + 0.85, STORE_BOUNDS.maxX - 0.85),
-      desiredCamY,
-      THREE.MathUtils.clamp(desiredCamZ, STORE_BOUNDS.minZ + 0.85, STORE_BOUNDS.maxZ - 0.85),
-    );
-    _v2.set(
-      this.playerX + Math.sin(this.heading) * 1.4,
-      1.35,
-      this.playerZ + Math.cos(this.heading) * 1.4,
-    );
+      _v1.set(
+        THREE.MathUtils.clamp(desiredCamX, STORE_BOUNDS.minX + 0.85, STORE_BOUNDS.maxX - 0.85),
+        desiredCamY,
+        THREE.MathUtils.clamp(desiredCamZ, STORE_BOUNDS.minZ + 0.85, STORE_BOUNDS.maxZ - 0.85),
+      );
+      _v2.set(
+        this.playerX + Math.sin(this.heading) * 1.4,
+        1.35,
+        this.playerZ + Math.cos(this.heading) * 1.4,
+      );
+    }
 
-    const dampFactor = 1 - Math.exp(-8.5 * dt);
+    const dampFactor = 1 - Math.exp(-(this.cameraMode === 'first_person' ? 16 : 8.5) * dt);
     this.smoothCamPos.lerp(_v1, dampFactor);
     this.smoothLookTarget.lerp(_v2, dampFactor);
     this.camera.position.copy(this.smoothCamPos);
     this.camera.lookAt(this.smoothLookTarget);
+    this.camera.updateMatrixWorld();
+
+    // Update GPU-composited world-anchored floating item bubble screen position
+    this.projectBubbleAnchor();
 
     this.pushMapState(false);
   }
@@ -894,12 +1257,15 @@ export class SupermarketEngine {
     window.removeEventListener('pointerup', this.handlePointerUp);
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this.handlePointerDown);
+    dom.removeEventListener('pointerleave', this.handlePointerLeave);
     dom.removeEventListener('wheel', this.handleWheel);
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
 
+    this.clearCheckoutMeshes();
     if (this.pickupAnim) {
       this.scene.remove(this.pickupAnim.flyingMesh);
     }
+    this.npcSystem.dispose();
     this.storeScene.dispose();
     this.shopper.dispose();
     this.audio.dispose();

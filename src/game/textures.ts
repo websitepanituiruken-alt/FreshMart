@@ -672,3 +672,125 @@ export function getProductThumbnail(product: ProductDefinition): string {
   thumbnailCache.set(product.id, url);
   return url;
 }
+
+export function createWoodBumpTexture(
+  anisotropy: number,
+  repeatX = 10,
+  repeatY = 1,
+): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 256);
+  ctx.fillStyle = '#303030';
+  ctx.fillRect(0, 0, 256, 256);
+
+  const slats = 8;
+  const gap = 5;
+  const slatW = 256 / slats - gap;
+
+  for (let i = 0; i < slats; i++) {
+    const x = i * (slatW + gap) + gap * 0.5;
+    ctx.fillStyle = '#C8C8C8';
+    ctx.fillRect(x, 0, slatW, 256);
+    ctx.fillStyle = '#A8A8A8';
+    ctx.fillRect(x + slatW * 0.28, 0, 2, 256);
+    ctx.fillRect(x + slatW * 0.72, 0, 1.5, 256);
+  }
+  return finalizeTexture(c, anisotropy, false, repeatX, repeatY);
+}
+
+export function createParkingLotTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(1024, 512);
+  ctx.fillStyle = '#4B525A';
+  ctx.fillRect(0, 0, 1024, 512);
+
+  // Subtle asphalt grain
+  let seed = 808;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 4200; i++) {
+    const v = 64 + Math.floor(rand() * 28);
+    ctx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+    ctx.fillRect(rand() * 1024, rand() * 512, 2.5, 2.5);
+  }
+
+  // Painted parking stalls along upper row
+  ctx.strokeStyle = 'rgba(244, 245, 247, 0.78)';
+  ctx.lineWidth = 6;
+  for (let x = 64; x <= 960; x += 96) {
+    ctx.beginPath();
+    ctx.moveTo(x, 18);
+    ctx.lineTo(x, 175);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(64, 18);
+  ctx.lineTo(960, 18);
+  ctx.stroke();
+
+  // Yellow dashed driveway lane divider
+  ctx.strokeStyle = 'rgba(234, 179, 8, 0.72)';
+  ctx.lineWidth = 6;
+  ctx.setLineDash([28, 22]);
+  ctx.beginPath();
+  ctx.moveTo(0, 320);
+  ctx.lineTo(1024, 320);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  return finalizeTexture(c, anisotropy, true, 1, 1);
+}
+
+export function createFrostGlassTexture(anisotropy: number): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(256, 256);
+  ctx.clearRect(0, 0, 256, 256);
+
+  // Subtle condensation frost gradient strongest at edges/bottom
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, 'rgba(224, 242, 254, 0.16)');
+  grad.addColorStop(0.55, 'rgba(224, 242, 254, 0.05)');
+  grad.addColorStop(1, 'rgba(219, 234, 254, 0.34)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Vertical crisp glass reflection sheen streaks
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+  ctx.beginPath();
+  ctx.moveTo(30, 0);
+  ctx.lineTo(72, 0);
+  ctx.lineTo(28, 256);
+  ctx.lineTo(0, 256);
+  ctx.closePath();
+  ctx.fill();
+
+  // Delicate condensation droplets
+  let seed = 91;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 180; i++) {
+    const x = rand() * 256;
+    const y = 120 + rand() * 136;
+    ctx.fillStyle = `rgba(255, 255, 255, ${0.08 + rand() * 0.22})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 0.8 + rand() * 1.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  return finalizeTexture(c, anisotropy, true, 1, 1);
+}
+
+export function createMistSpriteTexture(): THREE.CanvasTexture {
+  const [c, ctx] = makeCanvas(64, 64);
+  const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+  grad.addColorStop(0, 'rgba(240, 249, 255, 0.52)');
+  grad.addColorStop(0.45, 'rgba(224, 242, 254, 0.22)');
+  grad.addColorStop(1, 'rgba(224, 242, 254, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+

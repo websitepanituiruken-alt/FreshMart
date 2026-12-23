@@ -49,3 +49,49 @@
 .store-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(24, 32, 38, 0.34);
 }
+
+/* Traditional thermal paper receipt serrated edges */
+.receipt-edge-top {
+  background:
+    linear-gradient(-45deg, #fffef8 6px, transparent 0),
+    linear-gradient(45deg, #fffef8 6px, transparent 0);
+  background-repeat: repeat-x;
+  background-size: 12px 12px;
+  height: 10px;
+}
+
+.receipt-edge-bottom {
+  background:
+    linear-gradient(-135deg, #fffef8 6px, transparent 0),
+    linear-gradient(135deg, #fffef8 6px, transparent 0);
+  background-repeat: repeat-x;
+  background-size: 12px 12px;
+  height: 10px;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    overflow: visible !important;
+    height: auto !important;
+    background: #ffffff !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-receipt-overlay {
+    position: static !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+
+  .print-receipt-slip {
+    box-shadow: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 auto !important;
+  }
+}

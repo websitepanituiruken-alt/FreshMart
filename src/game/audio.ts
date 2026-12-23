@@ -108,6 +108,22 @@ export class StoreAudio {
     osc2.stop(t + 0.1);
   }
 
+  public playScanBeep() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const beep = ctx.createOscillator();
+    const bg = ctx.createGain();
+    beep.type = 'square';
+    beep.frequency.setValueAtTime(2280, t);
+    bg.gain.setValueAtTime(0.055, t);
+    bg.gain.exponentialRampToValueAtTime(0.0001, t + 0.08);
+    beep.connect(bg);
+    bg.connect(ctx.destination);
+    beep.start(t);
+    beep.stop(t + 0.085);
+  }
+
   public playCheckoutChime() {
     const ctx = this.ensureContext();
     if (!ctx) return;

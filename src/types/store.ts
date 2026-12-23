@@ -83,8 +83,11 @@ export interface NavTarget {
   z: number;
 }
 
+export type CameraMode = 'third_person' | 'first_person';
+
 export interface ShelfInteractPrompt {
   type: 'product' | 'checkout';
+  source: 'hover' | 'proximity';
   productId?: string;
   aisleId?: number;
   name: string;
@@ -92,7 +95,23 @@ export interface ShelfInteractPrompt {
   unit?: string;
   price?: number;
   remainingStock?: number;
+  inCartQty?: number;
+  canReach?: boolean;
   actionText: string;
+}
+
+export interface BubbleAnchor {
+  x: number;
+  y: number;
+  visible: boolean;
+}
+
+export interface CheckoutScanStatus {
+  active: boolean;
+  laneId?: number;
+  currentName: string;
+  scannedCount: number;
+  totalCount: number;
 }
 
 export interface PlayerMapState {
@@ -110,4 +129,32 @@ export interface AABB {
   minZ: number;
   maxZ: number;
   label?: string;
+}
+
+export interface WalletTransaction {
+  id: string;
+  type: 'deposit' | 'payment';
+  label: string;
+  amount: number;
+  timestamp: string;
+  balanceAfter: number;
+  itemCount?: number;
+}
+
+export interface ReceiptRecord {
+  receiptId: string;
+  paidAt: string;
+  items: Array<{
+    productId: string;
+    name: string;
+    brand: string;
+    quantity: number;
+    unitPrice: number;
+  }>;
+  totalCount: number;
+  subtotal: number;
+  tax: number;
+  total: number;
+  walletBefore: number;
+  walletAfter: number;
 }

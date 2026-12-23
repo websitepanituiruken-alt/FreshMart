@@ -4,8 +4,10 @@ import {
   ChevronRight,
   Minus,
   Plus,
+  ScanBarcode,
   ShoppingCart,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import { PRODUCT_MAP } from '../data/catalog';
 import { getProductThumbnail } from '../game/textures';
@@ -15,6 +17,8 @@ interface ShoppingCartPanelProps {
   open: boolean;
   onToggleOpen: () => void;
   items: CartItem[];
+  walletBalance: number;
+  onOpenWallet: () => void;
   onIncrease: (productId: string) => void;
   onDecrease: (productId: string) => void;
   onRemove: (productId: string) => void;
@@ -26,6 +30,8 @@ export function ShoppingCartPanel({
   open,
   onToggleOpen,
   items,
+  walletBalance,
+  onOpenWallet,
   onIncrease,
   onDecrease,
   onRemove,
@@ -201,17 +207,36 @@ export function ShoppingCartPanel({
               ${total.toFixed(2)}
             </span>
           </div>
+          <button
+            type="button"
+            onClick={onOpenWallet}
+            className="w-full flex items-center justify-between pt-1 text-[11px] hover:opacity-80 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1 text-[#5B6670] font-medium">
+              <Wallet className="w-3 h-3 text-[#1A4D3E]" />
+              Wallet Balance
+            </span>
+            <span
+              className={`font-mono-nums font-bold ${
+                total > walletBalance ? 'text-[#C2410C]' : 'text-[#1A4D3E]'
+              }`}
+            >
+              ${walletBalance.toFixed(2)}
+              {total > walletBalance ? ' · Top up' : ''}
+            </span>
+          </button>
         </div>
         <button
           onClick={onCheckout}
           disabled={items.length === 0}
-          className={`w-full py-2.5 rounded-lg font-display text-xs font-bold transition-colors ${
+          className={`w-full py-2.5 rounded-lg font-display text-xs font-bold transition-colors inline-flex items-center justify-center gap-2 ${
             items.length === 0
               ? 'bg-black/10 text-[#64748B] cursor-not-allowed'
               : 'bg-[#1A4D3E] hover:bg-[#133A2E] text-white cursor-pointer'
           }`}
         >
-          Proceed to Checkout
+          <ScanBarcode className="w-4 h-4" />
+          <span>Scan &amp; Checkout</span>
         </button>
       </div>
     </aside>

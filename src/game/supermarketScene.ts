@@ -23,11 +23,15 @@ import {
   createCeilingTexture,
   createConveyorTexture,
   createEndcapPromoTexture,
+  createFrostGlassTexture,
+  createMistSpriteTexture,
+  createParkingLotTexture,
   createPosScreenTexture,
   createPriceRailTexture,
   createStoreBannerTexture,
   createTerrazzoFloorTextures,
   createWireGridTexture,
+  createWoodBumpTexture,
   createWoodSlatTexture,
 } from './textures';
 import { ProductMeshFactory } from './productMeshes';
@@ -52,6 +56,13 @@ export interface SupermarketSceneRefs {
   navPathGroup: THREE.Group;
   navBeacon: THREE.Group;
   productFactory: ProductMeshFactory;
+  updateAtmosphere: (
+    dt: number,
+    elapsed: number,
+    conveyorSpeed: number,
+    laserActive: number,
+    laserLane?: { x: number; z: number },
+  ) => void;
   updateNavHighlight: (aisleId: number | null, route: Array<{ x: number; z: number }>, targetPos: { x: number; z: number } | null) => void;
   updateStockVisual: (productId: string, remaining: number) => void;
   resetAllStock: () => void;
@@ -145,9 +156,14 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
 
   const ceilingTex = trackTex(createCeilingTexture(anisotropy));
   const woodSlatTex = trackTex(createWoodSlatTexture(anisotropy, '#9E6E42', '#4E3119', 10, 1));
+  const woodBumpTex = trackTex(createWoodBumpTexture(anisotropy, 10, 1));
   const woodWarmTex = trackTex(createWoodSlatTexture(anisotropy, '#B07D4F', '#6B4626', 4, 1));
+  const woodWarmBumpTex = trackTex(createWoodBumpTexture(anisotropy, 4, 1));
   const conveyorTex = trackTex(createConveyorTexture(anisotropy));
   const wireTex = trackTex(createWireGridTexture(anisotropy));
+  const parkingTex = trackTex(createParkingLotTexture(anisotropy));
+  const frostTex = trackTex(createFrostGlassTexture(anisotropy));
+  const mistTex = trackTex(createMistSpriteTexture());
 
   const floorW = STORE_BOUNDS.maxX - STORE_BOUNDS.minX; // 45
   const floorD = STORE_BOUNDS.maxZ - STORE_BOUNDS.minZ; // 37
@@ -158,8 +174,20 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
   const wallMat = new THREE.MeshStandardMaterial({ color: 0xf1f0eb, roughness: 0.86, metalness: 0.02 });
   const darkTrimMat = new THREE.MeshStandardMaterial({ color: 0x22292f, roughness: 0.52, metalness: 0.25 });
   const steelMat = new THREE.MeshStandardMaterial({ color: 0xbec6ce, roughness: 0.28, metalness: 0.86 });
-  const woodSlatMat = new THREE.MeshStandardMaterial({ map: woodSlatTex, roughness: 0.72, metalness: 0.04 });
-  const woodWarmMat = new THREE.MeshStandardMaterial({ map: woodWarmTex, roughness: 0.7, metalness: 0.02 });
+  const woodSlatMat = new THREE.MeshStandardMaterial({
+    map: woodSlatTex,
+    bumpMap: woodBumpTex,
+    bumpScale: 0.045,
+    roughness: 0.68,
+    metalness: 0.04,
+  });
+  const woodWarmMat = new THREE.MeshStandardMaterial({
+    map: woodWarmTex,
+    bumpMap: woodWarmBumpTex,
+    bumpScale: 0.035,
+    roughness: 0.66,
+    metalness: 0.03,
+  });
   const greenBrandMat = new THREE.MeshStandardMaterial({ color: 0x1a4d3e, roughness: 0.55, metalness: 0.08 });
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: 0xdff2fa,
@@ -169,8 +197,17 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
     metalness: 0.05,
     depthWrite: false,
   });
+  const frostGlassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe6f4ff,
+    map: frostTex,
+    transparent: true,
+    opacity: isSoftwareGl ? 0.42 : 0.34,
+    roughness: 0.16,
+    metalness: 0.06,
+    depthWrite: false,
+  });
 
-  // --- 1. Floor (Polished Terrazzo) ---
+  // --- 1. Floor (Subtle Glossy Polished Terrazzo) ---
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(floorW + 1, floorD + 1),
     new THREE.MeshStandardMaterial({
@@ -178,8 +215,9 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
       roughnessMap: floorTex.roughnessMap,
       bumpMap: floorTex.bumpMap,
       bumpScale: 0.012,
-      roughness: 0.65,
-      metalness: 0.06,
+      roughness: 0.44,
+      metalness: 0.14,
+      envMapIntensity: 1.18,
     }),
   );
   floor.rotation.x = -Math.PI / 2;
@@ -187,14 +225,92 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
   floor.receiveShadow = true;
   group.add(floor);
 
-  // Exterior sunlit concrete sidewalk & plaza apron beyond front glass wall
+  // Exterior sunlit concrete sidewalk, landscaped verge & detailed parking lot beyond storefront glass
   const sidewalk = new THREE.Mesh(
-    new THREE.PlaneGeometry(90, 26),
+    new THREE.PlaneGeometry(96, 6.2),
     new THREE.MeshStandardMaterial({ color: 0xd6d3cb, roughness: 0.9, metalness: 0.02 }),
   );
   sidewalk.rotation.x = -Math.PI / 2;
-  sidewalk.position.set(0, -0.02, STORE_BOUNDS.maxZ + 12.5);
+  sidewalk.position.set(0, -0.02, STORE_BOUNDS.maxZ + 3.1);
   group.add(sidewalk);
+
+  const parkingLot = new THREE.Mesh(
+    new THREE.PlaneGeometry(96, 36),
+    new THREE.MeshStandardMaterial({ map: parkingTex, roughness: 0.92, metalness: 0.02 }),
+  );
+  parkingLot.rotation.x = -Math.PI / 2;
+  parkingLot.position.set(0, -0.05, STORE_BOUNDS.maxZ + 24.0);
+  group.add(parkingLot);
+
+  // Low concrete curb & grassy planter strip along parking lot edge
+  const curb = new THREE.Mesh(
+    new THREE.BoxGeometry(96, 0.18, 0.45),
+    new THREE.MeshStandardMaterial({ color: 0xc2beb6, roughness: 0.92 }),
+  );
+  curb.position.set(0, 0.04, STORE_BOUNDS.maxZ + 6.2);
+  group.add(curb);
+
+  const grass = new THREE.Mesh(
+    new THREE.PlaneGeometry(96, 22),
+    new THREE.MeshStandardMaterial({ color: 0x5c7c4f, roughness: 0.96 }),
+  );
+  grass.rotation.x = -Math.PI / 2;
+  grass.position.set(0, -0.06, STORE_BOUNDS.maxZ + 52.0);
+  group.add(grass);
+
+  // Exterior parked cars (composite multi-part silhouettes visible through storefront glass!)
+  const makeParkedCar = (x: number, z: number, colorHex: number, rotY = 0) => {
+    const car = new THREE.Group();
+    car.position.set(x, 0, z);
+    car.rotation.y = rotY;
+    const paint = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.28, metalness: 0.55 });
+    const winMat = new THREE.MeshStandardMaterial({ color: 0x2a3946, roughness: 0.12, metalness: 0.4 });
+    const tireMat = new THREE.MeshStandardMaterial({ color: 0x1d2024, roughness: 0.9 });
+    const chassis = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.68, 4.3), paint);
+    chassis.position.y = 0.62;
+    car.add(chassis);
+    const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.56, 2.25), paint);
+    cabin.position.set(0, 1.2, -0.15);
+    car.add(cabin);
+    const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.44, 2.0), winMat);
+    windshield.position.set(0, 1.18, -0.15);
+    car.add(windshield);
+    const wheelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.22, 12);
+    wheelGeo.rotateZ(Math.PI / 2);
+    for (const [wx, wz] of [[-0.95, 1.3], [0.95, 1.3], [-0.95, -1.3], [0.95, -1.3]]) {
+      const w = new THREE.Mesh(wheelGeo, tireMat);
+      w.position.set(wx, 0.32, wz);
+      car.add(w);
+    }
+    group.add(car);
+  };
+  makeParkedCar(-10.5, STORE_BOUNDS.maxZ + 11.2, 0x3b4e63, 0.03);
+  makeParkedCar(-1.8, STORE_BOUNDS.maxZ + 11.4, 0xd8dce0, -0.02);
+  makeParkedCar(14.0, STORE_BOUNDS.maxZ + 11.5, 0x7c3228, 0.02);
+
+  // Exterior boulevard trees & lamp posts
+  const extTrunkMat = new THREE.MeshStandardMaterial({ color: 0x5c422c, roughness: 0.9 });
+  const extLeafMat = new THREE.MeshStandardMaterial({ color: 0x457042, roughness: 0.82 });
+  for (const tx of [-20, -6.5, 6.5, 20.5]) {
+    const tr = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.26, 2.8, 8), extTrunkMat);
+    tr.position.set(tx, 1.4, STORE_BOUNDS.maxZ + 7.2);
+    group.add(tr);
+    const canopy = new THREE.Mesh(new THREE.SphereGeometry(1.55, 10, 8), extLeafMat);
+    canopy.position.set(tx, 3.6, STORE_BOUNDS.maxZ + 7.2);
+    canopy.scale.set(1, 0.86, 1);
+    group.add(canopy);
+  }
+  for (const lx of [-15, 0, 15]) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 6.0, 8), darkTrimMat);
+    post.position.set(lx, 3.0, STORE_BOUNDS.maxZ + 15.0);
+    group.add(post);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.12, 0.22), darkTrimMat);
+    arm.position.set(lx, 5.95, STORE_BOUNDS.maxZ + 14.5);
+    group.add(arm);
+    const bulb = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.08, 0.18), new THREE.MeshBasicMaterial({ color: 0xfff8e1 }));
+    bulb.position.set(lx, 5.88, STORE_BOUNDS.maxZ + 14.2);
+    group.add(bulb);
+  }
 
   // Subtle green entrance welcome runner mats (offset Y=+0.015 to avoid z-fighting)
   const matGeo = new THREE.BoxGeometry(5.6, 0.018, 2.2);
@@ -388,6 +504,34 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
   stripInst.computeBoundingSphere();
   group.add(housingInst, stripInst);
 
+  // Architectural Ceiling Skylights & Subtle Soft Daylight Sunbeams
+  const skyPanelMat = new THREE.MeshBasicMaterial({ color: 0xf4faff });
+  const sunbeamMat = new THREE.MeshBasicMaterial({
+    color: 0xfff8e6,
+    transparent: true,
+    opacity: 0.045,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  for (const [skx, skz, skw, skd] of [
+    [-8, 9.2, 7.5, 2.2],
+    [8, 9.2, 7.5, 2.2],
+    [0, -2.5, 4.6, 8.2],
+  ] as Array<[number, number, number, number]>) {
+    const well = new THREE.Mesh(new THREE.BoxGeometry(skw + 0.4, 0.22, skd + 0.4), darkTrimMat);
+    well.position.set(skx, ceilY - 0.12, skz);
+    group.add(well);
+    const pane = new THREE.Mesh(new THREE.PlaneGeometry(skw, skd), skyPanelMat);
+    pane.rotation.x = Math.PI / 2;
+    pane.position.set(skx, ceilY - 0.24, skz);
+    group.add(pane);
+
+    const beam = new THREE.Mesh(new THREE.PlaneGeometry(skw * 0.85, 5.4), sunbeamMat);
+    beam.position.set(skx - 0.35, ceilY - 2.9, skz - 0.35);
+    beam.rotation.z = -0.18;
+    group.add(beam);
+  }
+
   // Structural interior columns at outer corners of concourse
   const colPositions = [
     [-19.5, 9.2],
@@ -473,11 +617,11 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
       rack.add(upright);
     }
 
-    // Glass doors on Frozen Foods faces (Aisle 6 corridorX = +2)
+    // Glass doors with condensation/frost sheen on Frozen Foods faces (Aisle 6 corridorX = +2)
     const addGlassDoors = (side: -1 | 1) => {
       const doorFrameX = side * (depth / 2 + 0.03);
       for (let dz = -6.0; dz <= 6.0; dz += 3.0) {
-        const glass = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.98, 2.86), glassMat);
+        const glass = new THREE.Mesh(new THREE.BoxGeometry(0.03, 1.98, 2.86), frostGlassMat);
         glass.position.set(doorFrameX, 1.32, dz);
         rack.add(glass);
 
@@ -681,14 +825,21 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
     stripe.position.y = 0.72;
     cg.add(stripe);
 
-    // Conveyor belt
-    const belt = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.62, 1.9),
-      new THREE.MeshStandardMaterial({ map: conveyorTex, roughness: 0.82 }),
-    );
+    // Animated ribbed conveyor belt (UV scrolled during checkout!)
+    const beltMat = new THREE.MeshStandardMaterial({ map: conveyorTex, roughness: 0.82 });
+    const belt = new THREE.Mesh(new THREE.PlaneGeometry(0.62, 1.9), beltMat);
     belt.rotation.x = -Math.PI / 2;
     belt.position.set(0.22, 0.892, -0.58);
     cg.add(belt);
+
+    // Recessed barcode scanner window plate
+    const scannerPlate = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.32, 0.24),
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.65 }),
+    );
+    scannerPlate.rotation.x = -Math.PI / 2;
+    scannerPlate.position.set(0.22, 0.895, 0.48);
+    cg.add(scannerPlate);
 
     // Stainless steel bagging deck
     const deck = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.04, 1.2), steelMat);
@@ -739,6 +890,76 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
 
     group.add(cg);
   }
+
+  // Active Checkout Barcode Scanner Red Laser Beam (Checkout Lane 3)
+  const lane3 = CHECKOUT_LANES[2];
+  const laserMat = new THREE.MeshBasicMaterial({
+    color: 0xff2b2b,
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
+  });
+  const checkoutLaser = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.24), laserMat);
+  checkoutLaser.position.set(lane3.x + 0.22, 1.01, lane3.z + 0.48);
+  checkoutLaser.rotation.x = -0.35;
+  group.add(checkoutLaser);
+
+  // --- 7b. Aisle 1 Overhead Produce Mister Bar & Fine Drifting Mist Particles ---
+  const mistBar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.025, 0.025, 11.5, 10),
+    steelMat,
+  );
+  mistBar.rotation.x = Math.PI / 2;
+  mistBar.position.set(-19.85, 2.38, GONDOLA_CENTER_Z);
+  group.add(mistBar);
+
+  const produceMistCount = 46;
+  const pMistPos = new Float32Array(produceMistCount * 3);
+  const pMistBaseY = new Float32Array(produceMistCount);
+  const pMistPhase = new Float32Array(produceMistCount);
+  for (let i = 0; i < produceMistCount; i++) {
+    pMistPos[i * 3] = -19.65 + (Math.random() - 0.5) * 0.45;
+    pMistBaseY[i] = 1.15 + Math.random() * 1.15;
+    pMistPos[i * 3 + 1] = pMistBaseY[i];
+    pMistPos[i * 3 + 2] = GONDOLA_CENTER_Z + (Math.random() - 0.5) * 10.8;
+    pMistPhase[i] = Math.random() * Math.PI * 2;
+  }
+  const pMistGeo = new THREE.BufferGeometry();
+  pMistGeo.setAttribute('position', new THREE.BufferAttribute(pMistPos, 3));
+  const pMistMat = new THREE.PointsMaterial({
+    map: mistTex,
+    size: 0.42,
+    transparent: true,
+    opacity: 0.34,
+    depthWrite: false,
+    color: 0xe0f7ff,
+  });
+  const produceMistPoints = new THREE.Points(pMistGeo, pMistMat);
+  group.add(produceMistPoints);
+
+  // --- 7c. Aisle 6 Freezer Cool Condensation Mist Wisps ---
+  const freezerMistCount = 34;
+  const fMistPos = new Float32Array(freezerMistCount * 3);
+  const fMistPhase = new Float32Array(freezerMistCount);
+  for (let i = 0; i < freezerMistCount; i++) {
+    const side = i % 2 === 0 ? -1 : 1;
+    fMistPos[i * 3] = 2 + side * (1.28 + Math.random() * 0.25);
+    fMistPos[i * 3 + 1] = 0.25 + Math.random() * 0.85;
+    fMistPos[i * 3 + 2] = GONDOLA_CENTER_Z + (Math.random() - 0.5) * 12.2;
+    fMistPhase[i] = Math.random() * Math.PI * 2;
+  }
+  const fMistGeo = new THREE.BufferGeometry();
+  fMistGeo.setAttribute('position', new THREE.BufferAttribute(fMistPos, 3));
+  const fMistMat = new THREE.PointsMaterial({
+    map: mistTex,
+    size: 0.55,
+    transparent: true,
+    opacity: 0.24,
+    depthWrite: false,
+    color: 0xdff2ff,
+  });
+  const freezerMistPoints = new THREE.Points(fMistGeo, fMistMat);
+  group.add(freezerMistPoints);
 
   // --- 8. Shopping Cart Corral (Entrance Right) & Spare Nested Carts ---
   const corralFrame = new THREE.Group();
@@ -920,8 +1141,46 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
     }
   };
 
+  const updateAtmosphere = (
+    dt: number,
+    elapsed: number,
+    conveyorSpeed: number,
+    laserActive: number,
+    laserLane?: { x: number; z: number },
+  ) => {
+    // Scroll conveyor belt texture smoothly
+    conveyorTex.offset.y -= dt * conveyorSpeed;
+
+    // Position and flash red barcode scanner laser on the active checkout lane
+    if (laserLane) {
+      checkoutLaser.position.set(laserLane.x + 0.22, 1.01, laserLane.z + 0.48);
+    }
+    laserMat.opacity = laserActive > 0.01 ? 0.52 * laserActive : 0;
+
+    // Gentle drifting produce mist (Aisle 1)
+    const pAttr = pMistGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < produceMistCount; i++) {
+      const cyc = (elapsed * 0.48 + pMistPhase[i]) % 1.0;
+      pAttr.setY(i, 2.34 - cyc * 1.15);
+    }
+    pAttr.needsUpdate = true;
+    pMistMat.opacity = 0.26 + Math.sin(elapsed * 1.4) * 0.08;
+
+    // Soft cool mist drifting gently near Aisle 6 freezer seals
+    const fAttr = fMistGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < freezerMistCount; i++) {
+      fAttr.setY(i, 0.22 + ((elapsed * 0.22 + fMistPhase[i]) % 0.72));
+    }
+    fAttr.needsUpdate = true;
+  };
+
   const dispose = () => {
     disposableTextures.forEach((t) => t.dispose());
+    pMistGeo.dispose();
+    pMistMat.dispose();
+    fMistGeo.dispose();
+    fMistMat.dispose();
+    laserMat.dispose();
     productFactory.dispose();
   };
 
@@ -937,6 +1196,7 @@ export function buildSupermarketScene(anisotropy: number, isSoftwareGl: boolean)
     navPathGroup,
     navBeacon,
     productFactory,
+    updateAtmosphere,
     updateNavHighlight,
     updateStockVisual,
     resetAllStock,
